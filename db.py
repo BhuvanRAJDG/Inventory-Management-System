@@ -7,6 +7,7 @@ business reports, and atomic transaction semantics.
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -117,7 +118,7 @@ class DatabaseManager:
 
     def _connect(self) -> Any:
         if self.engine == "sqlite":
-            conn = sqlite3.connect(self.config["sqlite_path"], isolation_level=None)
+            conn = sqlite3.connect(self.config["sqlite_path"], timeout=15.0, isolation_level=None)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON;")
             return conn
@@ -144,9 +145,13 @@ class DatabaseManager:
 
     @contextmanager
     def transaction(self, conn: Any) -> Iterator[None]:
-        """Execute statements in an atomic transaction with automatic ROLLBACK on error."""
+        """Execute statements in an atomic transaction with automatic ROLLBACK on error.
+
+        Uses BEGIN IMMEDIATE on SQLite so concurrent writers serialize immediately
+        before reading MAX(id) or stock_qty.
+        """
         if self.engine == "sqlite":
-            conn.execute("BEGIN;")
+            conn.execute("BEGIN IMMEDIATE;")
         else:
             conn.begin()
         try:
@@ -161,6 +166,12 @@ class DatabaseManager:
             else:
                 conn.rollback()
             raise
+
+    def _next_id(self, conn: Any, table: str, pk_column: str) -> int:
+        """Compute next sequential primary key inside an active write transaction."""
+        suffix = " FOR UPDATE" if self.engine == "mysql" else ""
+        sql = f"SELECT COALESCE(MAX({pk_column}), 0) + 1 AS nid FROM {table}{suffix}"
+        return int(self.fetch_one(conn, sql)["nid"])
 
     def fetch_all(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         """Execute a SELECT and return normalized row dicts."""
@@ -217,6 +228,9 @@ class DatabaseManager:
     def ensure_initialized(self, reset: bool = False) -> None:
         """Create schema, seed data, and vw_low_stock if absent or reset=True."""
         if self.engine == "mysql" and reset:
+            db_name = self.config["mysql_database"]
+            if not re.fullmatch(r"[A-Za-z0-9_]+", db_name):
+                raise ValueError("Invalid MYSQL_DATABASE identifier.")
             # Ensure target database exists before connecting to it
             raw_conn = pymysql.connect(
                 host=self.config["mysql_host"],
@@ -228,7 +242,7 @@ class DatabaseManager:
             )
             try:
                 with raw_conn.cursor() as cur:
-                    cur.execute(f"CREATE DATABASE IF NOT EXISTS `{self.config['mysql_database']}`;")
+                    cur.execute(f"CREATE DATABASE IF NOT EXISTS `{db_name}`;")
             finally:
                 raw_conn.close()
 
@@ -360,12 +374,13 @@ class DatabaseManager:
 
     def create_supplier(self, name: str, city: str, phone: str) -> dict[str, Any]:
         with self.connection() as conn:
-            next_id = self.fetch_one(conn, "SELECT COALESCE(MAX(supplier_id), 0) + 1 AS nid FROM Supplier")["nid"]
-            self.execute_dml(
-                conn,
-                "INSERT INTO Supplier (supplier_id, name, city, phone) VALUES (?, ?, ?, ?)",
-                (next_id, name, city, phone),
-            )
+            with self.transaction(conn):
+                next_id = self._next_id(conn, "Supplier", "supplier_id")
+                self.execute_dml(
+                    conn,
+                    "INSERT INTO Supplier (supplier_id, name, city, phone) VALUES (?, ?, ?, ?)",
+                    (next_id, name, city, phone),
+                )
             return self.fetch_one(conn, "SELECT * FROM Supplier WHERE supplier_id = ?", (next_id,))
 
     def update_supplier(self, supplier_id: int, name: str, city: str, phone: str) -> dict[str, Any]:
@@ -409,7 +424,7 @@ class DatabaseManager:
                 clauses.append("p.supplier_id = ?")
                 params.append(supplier_id)
             if low_stock_only:
-                clauses.append("p.stock_qty < p.reorder_level")
+                clauses.append("p.product_id IN (SELECT product_id FROM vw_low_stock)")
             if min_price is not None and max_price is not None:
                 clauses.append("p.unit_price BETWEEN ? AND ?")
                 params.extend([min_price, max_price])
@@ -440,19 +455,33 @@ class DatabaseManager:
             """
             return self.fetch_all(conn, sql, tuple(params))
 
+    def list_low_stock(self) -> list[dict[str, Any]]:
+        """Retrieve low-stock products directly from the vw_low_stock database view."""
+        with self.connection() as conn:
+            return self.fetch_all(
+                conn,
+                """
+                SELECT product_id, product_name, stock_qty, reorder_level,
+                       stock_shortfall, supplier_name, supplier_phone
+                FROM vw_low_stock
+                ORDER BY stock_shortfall DESC, product_id ASC
+                """,
+            )
+
     def create_product(
         self, name: str, supplier_id: int, unit_price: float, stock_qty: int, reorder_level: int
     ) -> dict[str, Any]:
         with self.connection() as conn:
-            next_id = self.fetch_one(conn, "SELECT COALESCE(MAX(product_id), 0) + 1 AS nid FROM Product")["nid"]
-            self.execute_dml(
-                conn,
-                """
-                INSERT INTO Product (product_id, name, supplier_id, unit_price, stock_qty, reorder_level)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (next_id, name, supplier_id, unit_price, stock_qty, reorder_level),
-            )
+            with self.transaction(conn):
+                next_id = self._next_id(conn, "Product", "product_id")
+                self.execute_dml(
+                    conn,
+                    """
+                    INSERT INTO Product (product_id, name, supplier_id, unit_price, stock_qty, reorder_level)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (next_id, name, supplier_id, unit_price, stock_qty, reorder_level),
+                )
             return self.fetch_one(conn, "SELECT * FROM Product WHERE product_id = ?", (next_id,))
 
     def update_product(
@@ -511,14 +540,16 @@ class DatabaseManager:
     def record_purchase(self, product_id: int, qty: int, purchase_date: str | None = None) -> dict[str, Any]:
         """Atomically record a purchase and increment product stock."""
         tx_date = purchase_date or date.today().isoformat()
+        lock_clause = " FOR UPDATE" if self.engine == "mysql" else ""
         with self.connection() as conn:
-            product = self.fetch_one(conn, "SELECT * FROM Product WHERE product_id = ?", (product_id,))
-            if not product:
-                raise NotFoundError(f"Product {product_id} not found.")
-            initial_stock = product["stock_qty"]
-
             with self.transaction(conn):
-                next_id = self.fetch_one(conn, "SELECT COALESCE(MAX(purchase_id), 0) + 1 AS nid FROM Purchase")["nid"]
+                product = self.fetch_one(
+                    conn, f"SELECT * FROM Product WHERE product_id = ?{lock_clause}", (product_id,)
+                )
+                if not product:
+                    raise NotFoundError(f"Product {product_id} not found.")
+                initial_stock = product["stock_qty"]
+                next_id = self._next_id(conn, "Purchase", "purchase_id")
                 self.execute_dml(
                     conn,
                     "INSERT INTO Purchase (purchase_id, product_id, qty, purchase_date) VALUES (?, ?, ?, ?)",
@@ -568,15 +599,18 @@ class DatabaseManager:
     def record_sale(self, product_id: int, qty: int, sale_date: str | None = None) -> dict[str, Any]:
         """Atomically record a sale and deduct stock; rolls back on insufficient stock."""
         tx_date = sale_date or date.today().isoformat()
+        lock_clause = " FOR UPDATE" if self.engine == "mysql" else ""
         with self.connection() as conn:
-            product = self.fetch_one(conn, "SELECT * FROM Product WHERE product_id = ?", (product_id,))
-            if not product:
-                raise NotFoundError(f"Product {product_id} not found.")
-            initial_stock = product["stock_qty"]
-
-            next_id = self.fetch_one(conn, "SELECT COALESCE(MAX(sale_id), 0) + 1 AS nid FROM Sale")["nid"]
+            next_id: int | None = None
             try:
                 with self.transaction(conn):
+                    product = self.fetch_one(
+                        conn, f"SELECT * FROM Product WHERE product_id = ?{lock_clause}", (product_id,)
+                    )
+                    if not product:
+                        raise NotFoundError(f"Product {product_id} not found.")
+                    initial_stock = product["stock_qty"]
+                    next_id = self._next_id(conn, "Sale", "sale_id")
                     self.execute_dml(
                         conn,
                         "INSERT INTO Sale (sale_id, product_id, qty, sale_date) VALUES (?, ?, ?, ?)",
@@ -590,7 +624,11 @@ class DatabaseManager:
             except ConstraintViolationError as exc:
                 # Re-verify after ROLLBACK that neither stock nor Sale changed
                 after_product = self.fetch_one(conn, "SELECT stock_qty FROM Product WHERE product_id = ?", (product_id,))
-                failed_rows = self.fetch_one(conn, "SELECT COUNT(*) AS cnt FROM Sale WHERE sale_id = ?", (next_id,))["cnt"]
+                failed_rows = (
+                    self.fetch_one(conn, "SELECT COUNT(*) AS cnt FROM Sale WHERE sale_id = ?", (next_id,))["cnt"]
+                    if next_id is not None
+                    else 0
+                )
                 raise ConstraintViolationError(
                     f"{exc.message} (Stock unchanged at {after_product['stock_qty']}; failed sale rows persisted: {failed_rows})",
                     status_code=409,
@@ -611,115 +649,85 @@ class DatabaseManager:
     # ------------------------------------------------------------------
     def get_business_reports(self, min_price: float = 200.0, max_price: float = 600.0) -> list[dict[str, Any]]:
         """Execute all 10 business SQL reports against the live database."""
+        sql_1 = (
+            "SELECT product_id, name AS product_name, unit_price "
+            "FROM Product WHERE unit_price BETWEEN ? AND ? "
+            "ORDER BY unit_price ASC, product_id ASC"
+        )
+        sql_2 = (
+            "SELECT product_id, name AS product_name, stock_qty, reorder_level, "
+            "(reorder_level - stock_qty) AS stock_shortfall "
+            "FROM Product WHERE stock_qty < reorder_level "
+            "ORDER BY stock_shortfall DESC, product_id ASC"
+        )
+        sql_3 = (
+            "SELECT p.product_id, p.name AS product_name, SUM(s.qty) AS total_qty_sold "
+            "FROM Sale s JOIN Product p ON p.product_id = s.product_id "
+            "GROUP BY p.product_id, p.name "
+            "ORDER BY total_qty_sold DESC, p.product_id ASC"
+        )
+        sql_4 = (
+            "SELECT su.supplier_id, su.name AS supplier_name, "
+            "ROUND(SUM(pu.qty * p.unit_price), 2) AS total_purchase_value "
+            "FROM Purchase pu JOIN Product p ON p.product_id = pu.product_id "
+            "JOIN Supplier su ON su.supplier_id = p.supplier_id "
+            "GROUP BY su.supplier_id, su.name "
+            "ORDER BY total_purchase_value DESC, su.supplier_id ASC"
+        )
+        sql_5 = (
+            "SELECT su.supplier_id, su.name AS supplier_name, COUNT(p.product_id) AS product_count "
+            "FROM Supplier su JOIN Product p ON p.supplier_id = su.supplier_id "
+            "GROUP BY su.supplier_id, su.name "
+            "HAVING COUNT(p.product_id) > 2 "
+            "ORDER BY product_count DESC, su.supplier_id ASC"
+        )
+        sql_6 = (
+            "SELECT p.product_id, p.name AS product_name, su.name AS supplier_name, "
+            "COALESCE(SUM(s.qty), 0) AS total_qty_sold "
+            "FROM Product p JOIN Supplier su ON su.supplier_id = p.supplier_id "
+            "LEFT JOIN Sale s ON s.product_id = p.product_id "
+            "GROUP BY p.product_id, p.name, su.name "
+            "ORDER BY p.product_id ASC"
+        )
+        sql_7 = (
+            "SELECT p.product_id, p.name AS product_name, p.stock_qty, p.unit_price "
+            "FROM Product p LEFT JOIN Sale s ON s.product_id = p.product_id "
+            "WHERE s.sale_id IS NULL "
+            "ORDER BY p.product_id ASC"
+        )
+        sql_8 = (
+            "SELECT p.product_id, p.name AS product_name, SUM(s.qty) AS total_qty_sold "
+            "FROM Sale s JOIN Product p ON p.product_id = s.product_id "
+            "GROUP BY p.product_id, p.name "
+            "HAVING SUM(s.qty) = ("
+            "SELECT MAX(product_totals.total_qty) FROM ("
+            "SELECT SUM(qty) AS total_qty FROM Sale GROUP BY product_id"
+            ") AS product_totals) "
+            "ORDER BY p.product_id ASC"
+        )
+        sql_9 = (
+            "SELECT product_id, name AS product_name, unit_price, "
+            "ROUND((SELECT AVG(unit_price) FROM Product), 2) AS avg_unit_price "
+            "FROM Product WHERE unit_price > (SELECT AVG(unit_price) FROM Product) "
+            "ORDER BY unit_price DESC, product_id ASC"
+        )
+        sql_10 = (
+            "SELECT product_id, product_name, stock_qty, reorder_level, "
+            "stock_shortfall, supplier_name, supplier_phone "
+            "FROM vw_low_stock ORDER BY stock_shortfall DESC, product_id ASC"
+        )
+
         with self.connection() as conn:
-            r1 = self.fetch_all(
-                conn,
-                """
-                SELECT product_id, name AS product_name, unit_price
-                FROM Product
-                WHERE unit_price BETWEEN ? AND ?
-                ORDER BY unit_price ASC, product_id ASC
-                """,
-                (min_price, max_price),
-            )
-            r2 = self.fetch_all(
-                conn,
-                """
-                SELECT product_id, name AS product_name, stock_qty, reorder_level,
-                       (reorder_level - stock_qty) AS stock_shortfall
-                FROM Product
-                WHERE stock_qty < reorder_level
-                ORDER BY stock_shortfall DESC, product_id ASC
-                """,
-            )
-            r3 = self.fetch_all(
-                conn,
-                """
-                SELECT p.product_id, p.name AS product_name, SUM(s.qty) AS total_qty_sold
-                FROM Sale s
-                JOIN Product p ON p.product_id = s.product_id
-                GROUP BY p.product_id, p.name
-                ORDER BY total_qty_sold DESC, p.product_id ASC
-                """,
-            )
-            r4 = self.fetch_all(
-                conn,
-                """
-                SELECT su.supplier_id, su.name AS supplier_name,
-                       ROUND(SUM(pu.qty * p.unit_price), 2) AS total_purchase_value
-                FROM Purchase pu
-                JOIN Product  p  ON p.product_id   = pu.product_id
-                JOIN Supplier su ON su.supplier_id = p.supplier_id
-                GROUP BY su.supplier_id, su.name
-                ORDER BY total_purchase_value DESC, su.supplier_id ASC
-                """,
-            )
-            r5 = self.fetch_all(
-                conn,
-                """
-                SELECT su.supplier_id, su.name AS supplier_name, COUNT(p.product_id) AS product_count
-                FROM Supplier su
-                JOIN Product p ON p.supplier_id = su.supplier_id
-                GROUP BY su.supplier_id, su.name
-                HAVING COUNT(p.product_id) > 2
-                ORDER BY product_count DESC, su.supplier_id ASC
-                """,
-            )
-            r6 = self.fetch_all(
-                conn,
-                """
-                SELECT p.product_id, p.name AS product_name, su.name AS supplier_name,
-                       COALESCE(SUM(s.qty), 0) AS total_qty_sold
-                FROM Product p
-                JOIN Supplier su ON su.supplier_id = p.supplier_id
-                LEFT JOIN Sale s ON s.product_id = p.product_id
-                GROUP BY p.product_id, p.name, su.name
-                ORDER BY p.product_id ASC
-                """,
-            )
-            r7 = self.fetch_all(
-                conn,
-                """
-                SELECT p.product_id, p.name AS product_name, p.stock_qty, p.unit_price
-                FROM Product p
-                LEFT JOIN Sale s ON s.product_id = p.product_id
-                WHERE s.sale_id IS NULL
-                ORDER BY p.product_id ASC
-                """,
-            )
-            r8 = self.fetch_all(
-                conn,
-                """
-                SELECT p.product_id, p.name AS product_name, SUM(s.qty) AS total_qty_sold
-                FROM Sale s
-                JOIN Product p ON p.product_id = s.product_id
-                GROUP BY p.product_id, p.name
-                HAVING SUM(s.qty) = (
-                    SELECT MAX(product_totals.total_qty)
-                    FROM (SELECT SUM(qty) AS total_qty FROM Sale GROUP BY product_id) AS product_totals
-                )
-                ORDER BY p.product_id ASC
-                """,
-            )
-            r9 = self.fetch_all(
-                conn,
-                """
-                SELECT product_id, name AS product_name, unit_price,
-                       ROUND((SELECT AVG(unit_price) FROM Product), 2) AS avg_unit_price
-                FROM Product
-                WHERE unit_price > (SELECT AVG(unit_price) FROM Product)
-                ORDER BY unit_price DESC, product_id ASC
-                """,
-            )
-            r10 = self.fetch_all(
-                conn,
-                """
-                SELECT product_id, product_name, stock_qty, reorder_level,
-                       stock_shortfall, supplier_name, supplier_phone
-                FROM vw_low_stock
-                ORDER BY stock_shortfall DESC, product_id ASC
-                """,
-            )
+            r1 = self.fetch_all(conn, sql_1, (min_price, max_price))
+            r2 = self.fetch_all(conn, sql_2)
+            r3 = self.fetch_all(conn, sql_3)
+            r4 = self.fetch_all(conn, sql_4)
+            r5 = self.fetch_all(conn, sql_5)
+            r6 = self.fetch_all(conn, sql_6)
+            r7 = self.fetch_all(conn, sql_7)
+            r8 = self.fetch_all(conn, sql_8)
+            r9 = self.fetch_all(conn, sql_9)
+            r10 = self.fetch_all(conn, sql_10)
 
         return [
             {
@@ -727,7 +735,7 @@ class DatabaseManager:
                 "number": 1,
                 "title": "Price Band Catalog",
                 "subtitle": f"Products priced between Rs. {min_price:.2f} and Rs. {max_price:.2f}, sorted ascending",
-                "sql": "SELECT product_id, name AS product_name, unit_price FROM Product WHERE unit_price BETWEEN ? AND ? ORDER BY unit_price ASC, product_id ASC;",
+                "sql": f"{_translate_sql(sql_1, self.engine)}; -- params: ({min_price:.2f}, {max_price:.2f})",
                 "columns": ["product_id", "product_name", "unit_price"],
                 "currency_columns": ["unit_price"],
                 "rows": r1,
@@ -737,7 +745,7 @@ class DatabaseManager:
                 "number": 2,
                 "title": "Low-Stock Reorder Alert",
                 "subtitle": "Products currently operating below their configured reorder threshold",
-                "sql": "SELECT product_id, name AS product_name, stock_qty, reorder_level, (reorder_level - stock_qty) AS stock_shortfall FROM Product WHERE stock_qty < reorder_level ORDER BY stock_shortfall DESC, product_id ASC;",
+                "sql": f"{sql_2};",
                 "columns": ["product_id", "product_name", "stock_qty", "reorder_level", "stock_shortfall"],
                 "currency_columns": [],
                 "rows": r2,
@@ -747,7 +755,7 @@ class DatabaseManager:
                 "number": 3,
                 "title": "Product Sales Volume",
                 "subtitle": "Total units sold per active product ranked by demand",
-                "sql": "SELECT p.product_id, p.name AS product_name, SUM(s.qty) AS total_qty_sold FROM Sale s JOIN Product p ON p.product_id = s.product_id GROUP BY p.product_id, p.name ORDER BY total_qty_sold DESC, p.product_id ASC;",
+                "sql": f"{sql_3};",
                 "columns": ["product_id", "product_name", "total_qty_sold"],
                 "currency_columns": [],
                 "rows": r3,
@@ -757,7 +765,7 @@ class DatabaseManager:
                 "number": 4,
                 "title": "Supplier Procurement Spend",
                 "subtitle": "Total historical purchase value grouped by supplier",
-                "sql": "SELECT su.supplier_id, su.name AS supplier_name, ROUND(SUM(pu.qty * p.unit_price), 2) AS total_purchase_value FROM Purchase pu JOIN Product p ON p.product_id = pu.product_id JOIN Supplier su ON su.supplier_id = p.supplier_id GROUP BY su.supplier_id, su.name ORDER BY total_purchase_value DESC, su.supplier_id ASC;",
+                "sql": f"{sql_4};",
                 "columns": ["supplier_id", "supplier_name", "total_purchase_value"],
                 "currency_columns": ["total_purchase_value"],
                 "rows": r4,
@@ -767,7 +775,7 @@ class DatabaseManager:
                 "number": 5,
                 "title": "Core Multi-Item Suppliers",
                 "subtitle": "Key suppliers providing more than two distinct catalog products",
-                "sql": "SELECT su.supplier_id, su.name AS supplier_name, COUNT(p.product_id) AS product_count FROM Supplier su JOIN Product p ON p.supplier_id = su.supplier_id GROUP BY su.supplier_id, su.name HAVING COUNT(p.product_id) > 2 ORDER BY product_count DESC, su.supplier_id ASC;",
+                "sql": f"{sql_5};",
                 "columns": ["supplier_id", "supplier_name", "product_count"],
                 "currency_columns": [],
                 "rows": r5,
@@ -777,7 +785,7 @@ class DatabaseManager:
                 "number": 6,
                 "title": "Complete Product Sales Matrix",
                 "subtitle": "All catalog items with supplier attribution and zero-filled unsold counts",
-                "sql": "SELECT p.product_id, p.name AS product_name, su.name AS supplier_name, COALESCE(SUM(s.qty), 0) AS total_qty_sold FROM Product p JOIN Supplier su ON su.supplier_id = p.supplier_id LEFT JOIN Sale s ON s.product_id = p.product_id GROUP BY p.product_id, p.name, su.name ORDER BY p.product_id ASC;",
+                "sql": f"{sql_6};",
                 "columns": ["product_id", "product_name", "supplier_name", "total_qty_sold"],
                 "currency_columns": [],
                 "rows": r6,
@@ -787,7 +795,7 @@ class DatabaseManager:
                 "number": 7,
                 "title": "Zero-Movement (Unsold) Inventory",
                 "subtitle": "Stocked catalog items with no recorded sales transactions",
-                "sql": "SELECT p.product_id, p.name AS product_name, p.stock_qty, p.unit_price FROM Product p LEFT JOIN Sale s ON s.product_id = p.product_id WHERE s.sale_id IS NULL ORDER BY p.product_id ASC;",
+                "sql": f"{sql_7};",
                 "columns": ["product_id", "product_name", "stock_qty", "unit_price"],
                 "currency_columns": ["unit_price"],
                 "rows": r7,
@@ -797,7 +805,7 @@ class DatabaseManager:
                 "number": 8,
                 "title": "Top-Performing Product(s)",
                 "subtitle": "Highest-volume selling product(s), including tie detection",
-                "sql": "SELECT p.product_id, p.name AS product_name, SUM(s.qty) AS total_qty_sold FROM Sale s JOIN Product p ON p.product_id = s.product_id GROUP BY p.product_id, p.name HAVING SUM(s.qty) = (SELECT MAX(t.total_qty) FROM (SELECT SUM(qty) AS total_qty FROM Sale GROUP BY product_id) AS t) ORDER BY p.product_id ASC;",
+                "sql": f"{sql_8};",
                 "columns": ["product_id", "product_name", "total_qty_sold"],
                 "currency_columns": [],
                 "rows": r8,
@@ -807,7 +815,7 @@ class DatabaseManager:
                 "number": 9,
                 "title": "Premium-Priced Catalog Items",
                 "subtitle": "Products priced above the catalog-wide average unit price",
-                "sql": "SELECT product_id, name AS product_name, unit_price, ROUND((SELECT AVG(unit_price) FROM Product), 2) AS avg_unit_price FROM Product WHERE unit_price > (SELECT AVG(unit_price) FROM Product) ORDER BY unit_price DESC, product_id ASC;",
+                "sql": f"{sql_9};",
                 "columns": ["product_id", "product_name", "unit_price", "avg_unit_price"],
                 "currency_columns": ["unit_price", "avg_unit_price"],
                 "rows": r9,
@@ -817,7 +825,7 @@ class DatabaseManager:
                 "number": 10,
                 "title": "Actionable Reorder Directory (vw_low_stock)",
                 "subtitle": "Live database view combining shortfall quantities with supplier phone contacts",
-                "sql": "SELECT product_id, product_name, stock_qty, reorder_level, stock_shortfall, supplier_name, supplier_phone FROM vw_low_stock ORDER BY stock_shortfall DESC, product_id ASC;",
+                "sql": f"{sql_10};",
                 "columns": ["product_id", "product_name", "stock_qty", "reorder_level", "stock_shortfall", "supplier_name", "supplier_phone"],
                 "currency_columns": [],
                 "rows": r10,

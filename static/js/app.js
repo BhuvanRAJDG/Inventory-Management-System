@@ -283,10 +283,25 @@ async function syncReferenceData() {
     `<option value="">All Products</option>` +
     state.products.map((p) => `<option value="${p.product_id}">${esc(p.name)}</option>`).join("");
 
-  document.getElementById("pur-product").innerHTML = productOptions;
-  document.getElementById("sale-product").innerHTML = productOptions;
-  document.getElementById("pur-filter-product").innerHTML = filterOptions;
-  document.getElementById("sale-filter-product").innerHTML = filterOptions;
+  const purProd = document.getElementById("pur-product");
+  const saleProd = document.getElementById("sale-product");
+  const purFilter = document.getElementById("pur-filter-product");
+  const saleFilter = document.getElementById("sale-filter-product");
+
+  const prevPurProd = purProd.value;
+  const prevSaleProd = saleProd.value;
+  const prevPurFilter = purFilter.value;
+  const prevSaleFilter = saleFilter.value;
+
+  purProd.innerHTML = productOptions;
+  saleProd.innerHTML = productOptions;
+  purFilter.innerHTML = filterOptions;
+  saleFilter.innerHTML = filterOptions;
+
+  if (prevPurProd) purProd.value = prevPurProd;
+  if (prevSaleProd) saleProd.value = prevSaleProd;
+  if (prevPurFilter) purFilter.value = prevPurFilter;
+  if (prevSaleFilter) saleFilter.value = prevSaleFilter;
 }
 
 async function loadProducts() {
@@ -806,9 +821,16 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-quick-purchase").addEventListener("click", () => switchView("purchases"));
 
   document.getElementById("btn-reset-db").addEventListener("click", async () => {
-    if (!confirm("Restore the database to its initial sample dataset? Any new changes will be reset.")) return;
+    const typed = prompt('Restore the database to its initial sample dataset? Type RESET to confirm:');
+    if (typed !== "RESET") {
+      if (typed !== null) showToast("Reset cancelled: confirmation text did not match RESET.", "error");
+      return;
+    }
     try {
-      await api("/api/database/reset", { method: "POST" });
+      await api("/api/database/reset", {
+        method: "POST",
+        body: JSON.stringify({ confirm: "RESET" }),
+      });
       showToast("Database reset to initial sample dataset.");
       await refreshActiveView();
     } catch (err) {

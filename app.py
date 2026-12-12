@@ -193,6 +193,11 @@ def create_app(db_manager: DatabaseManager | None = None, init_db: bool = True) 
         result = db.record_sale(product_id=product_id, qty=qty, sale_date=sale_date)
         return jsonify({"ok": True, **result}), 201
 
+    # --- Low-Stock View Endpoint (vw_low_stock) ---
+    @app.get("/api/low-stock")
+    def get_low_stock():
+        return jsonify({"ok": True, "items": db.list_low_stock()})
+
     # --- Reports & Analytics ---
     @app.get("/api/reports")
     def get_reports():
@@ -205,9 +210,15 @@ def create_app(db_manager: DatabaseManager | None = None, init_db: bool = True) 
         reports = db.get_business_reports(min_price=min_price, max_price=max_price)
         return jsonify({"ok": True, "reports": reports})
 
-    # --- Sample Dataset Restore ---
+    # --- Protected Sample Dataset Restore ---
     @app.post("/api/database/reset")
     def reset_database():
+        allow_reset = os.getenv("ALLOW_DB_RESET", "true").strip().lower() in ("1", "true", "yes")
+        if not allow_reset:
+            raise InventoryError("Database reset is disabled by server configuration.", status_code=403)
+        payload = request.get_json(silent=True) or {}
+        if payload.get("confirm") != "RESET":
+            raise InventoryError('Confirmation required: send {"confirm": "RESET"}.', status_code=400)
         db.ensure_initialized(reset=True)
         return jsonify({"ok": True, "message": "Database restored to initial sample dataset."})
 

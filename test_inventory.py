@@ -14,6 +14,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from app import create_app
@@ -305,16 +306,55 @@ class InventoryApiIntegrationTests(unittest.TestCase):
         reports = rep_res["reports"]
         self.assertEqual(len(reports), 10)
         self.assertEqual([len(r["rows"]) for r in reports], [7, 5, 12, 5, 3, 15, 3, 1, 6, 5])
+        # Verify Q8 displayed SQL matches executed SQL alias
+        self.assertIn("product_totals", reports[7]["sql"])
 
-        # Verify dynamic parameters change Report 1 output
+        # Verify /api/low-stock reads directly from vw_low_stock
+        low_res = self.client.get("/api/low-stock").get_json()
+        self.assertEqual(len(low_res["items"]), 5)
+        self.assertEqual([r["product_id"] for r in low_res["items"]], [5, 9, 12, 2, 8])
+
+        # Verify dynamic parameters & empty result handling
         narrow = self.client.get("/api/reports?min_price=1000&max_price=1300").get_json()["reports"][0]
         self.assertEqual(len(narrow["rows"]), 2)
+        empty = self.client.get("/api/reports?min_price=9000&max_price=9999").get_json()["reports"][0]
+        self.assertEqual(empty["rows"], [])
 
-        # Verify reset restores initial dataset
+        # Verify reset protection rejects missing/invalid confirmation
         self.client.post("/api/sales", json={"product_id": 7, "qty": 2, "sale_date": "2026-04-03"})
-        reset = self.client.post("/api/database/reset")
+        blocked_reset = self.client.post("/api/database/reset", json={})
+        self.assertEqual(blocked_reset.status_code, 400)
+        self.assertEqual(len(self.client.get("/api/sales").get_json()["items"]), 19)
+
+        # Verify confirmed reset restores initial dataset
+        reset = self.client.post("/api/database/reset", json={"confirm": "RESET"})
         self.assertEqual(reset.status_code, 200)
         self.assertEqual(len(self.client.get("/api/sales").get_json()["items"]), 18)
+
+    def test_concurrent_sales_prevent_overselling_and_id_collisions(self) -> None:
+        # Product 9 starts with stock_qty = 4; two concurrent threads each try to buy 3 units.
+        # Only one can succeed (leaving stock=1); the second must roll back.
+        def attempt_sale() -> int:
+            app_instance = create_app(db_manager=self.db_manager, init_db=False)
+            client = app_instance.test_client()
+            resp = client.post("/api/sales", json={"product_id": 9, "qty": 3, "sale_date": "2026-04-04"})
+            return resp.status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = sorted(pool.map(lambda _: attempt_sale(), range(2)))
+
+        self.assertEqual(statuses, [201, 409])
+        prod9 = [p for p in self.client.get("/api/products").get_json()["items"] if p["product_id"] == 9][0]
+        self.assertEqual(prod9["stock_qty"], 1)
+
+    def test_persistence_across_app_restart(self) -> None:
+        self.client.post("/api/sales", json={"product_id": 7, "qty": 2, "sale_date": "2026-04-05"})
+        restarted_app = create_app(db_manager=self.db_manager, init_db=True)
+        restarted_client = restarted_app.test_client()
+        sales = restarted_client.get("/api/sales").get_json()["items"]
+        self.assertEqual(len(sales), 19)
+        prod7 = [p for p in restarted_client.get("/api/products").get_json()["items"] if p["product_id"] == 7][0]
+        self.assertEqual(prod7["stock_qty"], 16)
 
 
 if __name__ == "__main__":
