@@ -1,0 +1,17 @@
+# Environment & Local Database
+.env
+*.db
+*.sqlite
+*.sqlite3
+
+# Python Caches & Virtual Environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db

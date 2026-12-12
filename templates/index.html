@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Inventory Management System</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Mobile Backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <!-- Sidebar Navigation -->
+    <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
+      <div class="sidebar-brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+            <polyline points="3.27 6.96 12 12.01 20.73 6.96"/>
+            <line x1="12" y1="22.08" x2="12" y2="12"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">Inventory Management System</div>
+          <div class="brand-subtitle">Operations &amp; Stock Control</div>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-dot"></span>
+          <span>Dashboard</span>
+        </button>
+        <button class="nav-item" data-view="products">
+          <span class="nav-dot"></span>
+          <span>Products</span>
+        </button>
+        <button class="nav-item" data-view="suppliers">
+          <span class="nav-dot"></span>
+          <span>Suppliers</span>
+        </button>
+        <button class="nav-item" data-view="purchases">
+          <span class="nav-dot"></span>
+          <span>Purchases</span>
+        </button>
+        <button class="nav-item" data-view="sales">
+          <span class="nav-dot"></span>
+          <span>Sales &amp; Transactions</span>
+        </button>
+        <button class="nav-item" data-view="reports">
+          <span class="nav-dot"></span>
+          <span>Reports &amp; Analytics</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="engine-badge">
+          <span class="status-pulse"></span>
+          <span>Database: <strong id="engine-label">LOADING</strong></span>
+        </div>
+        <button id="btn-reset-db" class="btn btn-ghost btn-sm full-width">
+          Reset Sample Dataset
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-menu" class="btn-icon mobile-only" aria-label="Open navigation">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="3" y1="6" x2="21" y2="6"/>
+              <line x1="3" y1="12" x2="21" y2="12"/>
+              <line x1="3" y1="18" x2="21" y2="18"/>
+            </svg>
+          </button>
+          <div>
+            <h1 id="page-title" class="page-title">Dashboard</h1>
+            <p id="page-subtitle" class="page-subtitle">Real-time stock valuation, reorder alerts, and transaction activity</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-quick-sale" class="btn btn-primary">+ Record Sale</button>
+          <button id="btn-quick-purchase" class="btn btn-secondary">+ Restock Purchase</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- Toast Banner -->
+        <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+        <!-- VIEW 1: DASHBOARD -->
+        <section id="view-dashboard" class="view active">
+          <div id="kpi-grid" class="kpi-grid"></div>
+
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Top-Selling Products</h2>
+                  <p class="card-desc">Units sold across recorded sales transactions</p>
+                </div>
+              </div>
+              <div id="chart-top-products" class="chart-box"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Supplier Procurement Spend</h2>
+                  <p class="card-desc">Cumulative purchase value by supplier (INR)</p>
+                </div>
+              </div>
+              <div id="chart-supplier-spend" class="chart-box"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Low-Stock Reorder Alerts</h2>
+                <p class="card-desc">Live data from database view <code>vw_low_stock</code></p>
+              </div>
+              <button class="btn btn-ghost btn-sm" data-jump="reports">Open Full Reports &rarr;</button>
+            </div>
+            <div id="dashboard-low-stock" class="table-wrap"></div>
+          </div>
+
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-header">
+                <h2>Recent Sales</h2>
+                <button class="btn btn-ghost btn-sm" data-jump="sales">View All</button>
+              </div>
+              <div id="dashboard-recent-sales" class="table-wrap"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>Recent Purchases</h2>
+                <button class="btn btn-ghost btn-sm" data-jump="purchases">View All</button>
+              </div>
+              <div id="dashboard-recent-purchases" class="table-wrap"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: PRODUCTS -->
+        <section id="view-products" class="view hidden">
+          <div class="card">
+            <div class="toolbar">
+              <div class="filter-group">
+                <input type="search" id="prod-search" class="input" placeholder="Search product or supplier..." />
+                <select id="prod-supplier-filter" class="input">
+                  <option value="">All Suppliers</option>
+                </select>
+                <input type="number" id="prod-min-price" class="input input-sm" placeholder="Min Rs." min="0" step="0.01" />
+                <input type="number" id="prod-max-price" class="input input-sm" placeholder="Max Rs." min="0" step="0.01" />
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="prod-low-stock" />
+                  <span>Low Stock Only</span>
+                </label>
+                <button id="prod-apply-filters" class="btn btn-secondary btn-sm">Apply</button>
+                <button id="prod-clear-filters" class="btn btn-ghost btn-sm">Clear</button>
+              </div>
+              <button id="btn-add-product" class="btn btn-primary">+ Add Product</button>
+            </div>
+            <div id="products-table" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: SUPPLIERS -->
+        <section id="view-suppliers" class="view hidden">
+          <div class="card">
+            <div class="toolbar">
+              <div class="filter-group">
+                <input type="search" id="sup-search" class="input" placeholder="Search supplier name, city, or phone..." />
+                <button id="sup-apply-search" class="btn btn-secondary btn-sm">Search</button>
+              </div>
+              <button id="btn-add-supplier" class="btn btn-primary">+ Add Supplier</button>
+            </div>
+            <div id="suppliers-table" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: PURCHASES -->
+        <section id="view-purchases" class="view hidden">
+          <div class="two-col-asymmetric">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Record Stock Purchase</h2>
+                  <p class="card-desc">Atomically inserts a purchase record and increments product stock</p>
+                </div>
+              </div>
+              <form id="purchase-form" class="form-stack">
+                <div class="form-field">
+                  <label for="pur-product">Product</label>
+                  <select id="pur-product" class="input" required></select>
+                </div>
+                <div class="form-row">
+                  <div class="form-field">
+                    <label for="pur-qty">Quantity</label>
+                    <input type="number" id="pur-qty" class="input" min="1" value="10" required />
+                  </div>
+                  <div class="form-field">
+                    <label for="pur-date">Purchase Date</label>
+                    <input type="date" id="pur-date" class="input" required />
+                  </div>
+                </div>
+                <div id="pur-preview" class="info-box">Select a product to preview stock impact.</div>
+                <button type="submit" class="btn btn-primary">Commit Purchase</button>
+              </form>
+              <div id="pur-tx-result" class="tx-banner hidden"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Purchase Ledger</h2>
+                  <p class="card-desc">Incoming inventory shipments</p>
+                </div>
+                <select id="pur-filter-product" class="input input-md">
+                  <option value="">All Products</option>
+                </select>
+              </div>
+              <div id="purchases-table" class="table-wrap"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: SALES & TRANSACTIONS -->
+        <section id="view-sales" class="view hidden">
+          <div class="two-col-asymmetric">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Process Sale Transaction</h2>
+                  <p class="card-desc">Atomic sale insert &amp; stock deduction with automatic rollback on insufficient stock</p>
+                </div>
+              </div>
+              <form id="sale-form" class="form-stack">
+                <div class="form-field">
+                  <label for="sale-product">Product</label>
+                  <select id="sale-product" class="input" required></select>
+                </div>
+                <div class="form-row">
+                  <div class="form-field">
+                    <label for="sale-qty">Quantity</label>
+                    <input type="number" id="sale-qty" class="input" min="1" value="1" required />
+                  </div>
+                  <div class="form-field">
+                    <label for="sale-date">Sale Date</label>
+                    <input type="date" id="sale-date" class="input" required />
+                  </div>
+                </div>
+                <div id="sale-preview" class="info-box">Select a product to preview available stock and order total.</div>
+                <div class="btn-row">
+                  <button type="submit" class="btn btn-primary">Commit Sale</button>
+                  <button type="button" id="btn-test-rollback" class="btn btn-danger-outline">
+                    Test Insufficient Stock Rollback
+                  </button>
+                </div>
+              </form>
+              <div id="sale-tx-result" class="tx-banner hidden"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Sales Ledger</h2>
+                  <p class="card-desc">Committed customer sales</p>
+                </div>
+                <select id="sale-filter-product" class="input input-md">
+                  <option value="">All Products</option>
+                </select>
+              </div>
+              <div id="sales-table" class="table-wrap"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 6: REPORTS & ANALYTICS -->
+        <section id="view-reports" class="view hidden">
+          <div class="card">
+            <div class="toolbar">
+              <div class="filter-group">
+                <label class="inline-label">Price Band Filter (Rs.):</label>
+                <input type="number" id="rep-min-price" class="input input-sm" value="200.00" min="0" step="0.01" />
+                <span>to</span>
+                <input type="number" id="rep-max-price" class="input input-sm" value="600.00" min="0" step="0.01" />
+                <button id="rep-refresh" class="btn btn-primary btn-sm">Run Reports</button>
+              </div>
+              <div class="filter-group">
+                <select id="rep-selector" class="input input-md">
+                  <option value="all">Show All 10 Business Reports</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="two-col-grid">
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Sales Volume by Product</h2>
+                  <p class="card-desc">Live aggregation across active catalog items</p>
+                </div>
+              </div>
+              <div id="rep-chart-sales" class="chart-box"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Low-Stock Shortfall Breakdown</h2>
+                  <p class="card-desc">Units needed to restore reorder thresholds</p>
+                </div>
+              </div>
+              <div id="rep-chart-shortfall" class="chart-box"></div>
+            </div>
+          </div>
+
+          <div id="reports-container" class="reports-grid"></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Reusable Modal -->
+  <div id="modal-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="modal-title">Modal Title</h3>
+        <button id="modal-close" class="btn-icon" aria-label="Close modal">&times;</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
